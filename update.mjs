@@ -131,6 +131,22 @@ function mapPeriods(item, caps) {
   });
 }
 
+// 套餐元信息（档位/到期日）：arkcli auth status 里 profiles_summary 带 plan_tier 与 expires_at；
+// 火山 Coding Plan Pro 年费就是靠 expires_at（次年同月日）确认，usage 接口本身不返回到期日
+function fetchProfileMeta(profile, home) {
+  try {
+    const args = ['auth', 'status', '--format', 'json'];
+    if (profile) args.push('--profile', profile);
+    const p = spawnSync('arkcli', args, { shell: true, encoding: 'utf8', ...(home ? { env: { ...process.env, USERPROFILE: home } } : {}) });
+    const so = p.stdout || '';
+    const j = JSON.parse(so.slice(so.indexOf('{')));
+    const list = Array.isArray(j.profiles_summary) ? j.profiles_summary : [];
+    const hit = list.find((x) => x.name === profile) || list.find((x) => x.plan === 'coding-plan') || list[0];
+    if (!hit) return null;
+    return { planTier: hit.plan_tier || '', expiresAt: hit.expires_at || '', displayName: hit.display_name || '', account: hit.account_id || '' };
+  } catch { return null; }
+}
+
 function fetchVolcOne(profile, home) {
   const edition = cfg.volcEdition === 'Lite' ? 'Lite' : 'Pro';
   const args = ['usage', 'plan', '--all', '--format', 'json'];
@@ -154,13 +170,16 @@ function fetchVolcOne(profile, home) {
   if (!coding && !agent) throw new Error('arkcli 未返回已订阅套餐用量（面板仅显示前 400 字，排查请手跑 arkcli usage plan --all --format json 看全文）: '
     + JSON.stringify(items).slice(0, 400));
   const viewer = { user: j.viewer?.user_name || j.viewer?.user_id || '', profile: j.viewer?.profile || '' };
+  const meta = fetchProfileMeta(profile, home);
   return {
     user: viewer.user,
     coding: coding
-      ? { ...viewer, edition, product: 'coding-plan', tier: coding.tier || edition, periods: mapPeriods(coding, VOLC_CAPS[edition]) }
+      ? { ...viewer, edition, product: 'coding-plan', tier: coding.tier || edition, periods: mapPeriods(coding, VOLC_CAPS[edition]),
+          planName: meta?.displayName || '', planTier: meta?.planTier || '', expiresAt: meta?.expiresAt || '', account: meta?.account || '' }
       : null,
     agent: agent
-      ? { ...viewer, edition: 'Personal', product: 'agent-plan', tier: agent.tier || '', periods: mapPeriods(agent, {}) }
+      ? { ...viewer, edition: 'Personal', product: 'agent-plan', tier: agent.tier || '', periods: mapPeriods(agent, {}),
+          planName: meta?.displayName || '', planTier: meta?.planTier || '', expiresAt: meta?.expiresAt || '', account: meta?.account || '' }
       : null,
   };
 }
@@ -667,6 +686,57 @@ function fetchMagpieConfig() {
   };
 }
 
+// ---------- magpie 当前年费池状态（2026-12-22 主任令：把"现在几个池子"弄到 coding plan 面板便于查看）----------
+// 数据源三处：①余额台账 volc_balance.jsonl 末行（Remain/Pct/Eta，纯本地推算）
+//             ②轮换状态 pool_autorotate_state.json（status/reset/last_429，权威快照）
+//             ③providers.json 的池名映射（30=Coding Pro 年费 / 31=Coding 年费1981 / 32=Coding 年费0526）
+// 只读本机文件，不含任何密钥；只展示当前订阅组成员 + 三个年费池。
+function collectPoolState() {
+  const watchDir = join(ROOT, '..', 'outputs', 'magpie_watch');
+  // ①余额：台账末行 {"t":..., "pools":{pid:{label,used,pct,remain,eta}}}
+  const balance = {};
+  try {
+    const p = join(watchDir, 'volc_balance.jsonl');
+    const lines = readFileSync(p, 'utf8').split('\n').filter((l) => l.trim().startsWith('{'));
+    if (lines.length) {
+      const last = JSON.parse(lines[lines.length - 1]);
+      for (const [id, v] of Object.entries(last.pools || {})) balance[id] = v;
+    }
+  } catch {}
+  // ②轮换状态
+  let st = {};
+  try { st = JSON.parse(readFileSync(join(watchDir, 'pool_autorotate_state.json'), 'utf8')).pools || {}; } catch {}
+  // ③池名映射 + 当前订阅组成员
+  let nameMap = {}, groupIds = [];
+  try {
+    const raw = JSON.parse(readFileSync(join(homedir(), '.config', 'magpie', 'providers.json'), 'utf8'));
+    for (const pr of (raw.providers || [])) nameMap[pr.id] = pr.name || pr.id;
+    const g = (raw.groups || []).find((x) => x.id === 'subscription') || (raw.groups || [])[0];
+    groupIds = (g?.members || []).map((m) => String(m).split('/')[0]);
+  } catch {}
+  // 关注集 = 当前组成员 ∪ 三个年费池（保持组内顺序在前）
+  const focus = [...new Set([...groupIds, 'volcengine-30', 'volcengine-31', 'volcengine-32'])];
+  const num = (s) => { const n = Number(String(s == null ? '' : s).replace(/[^0-9.]/g, '')); return Number.isFinite(n) ? n : null; };
+  const pools = focus.map((id) => {
+    const s = st[id] || {}, b = balance[id] || {};
+    return {
+      id, name: nameMap[id] || id,
+      status: s.status || 'unknown',           // ok / cooldown / quota / down / unknown
+      reset: s.reset || null,                   // 原始 reset 时间串
+      last429: s.last_429 || null,
+      remain: num(b.remain),                    // 本月剩余（次数，纯本地推算）
+      pct: b.pct || null, eta: b.eta || null,
+      inGroup: groupIds.includes(id),
+    };
+  });
+  return {
+    ts: Date.now(),
+    updated: (() => { try { return JSON.parse(readFileSync(join(watchDir, 'pool_autorotate_state.json'), 'utf8')).updated || null; } catch { return null; } })(),
+    balanceTs: (() => { try { const L = readFileSync(join(watchDir, 'volc_balance.jsonl'), 'utf8').split('\n').filter((l) => l.trim().startsWith('{')); return L.length ? JSON.parse(L[L.length - 1]).t : null; } catch { return null; } })(),
+    pools,
+  };
+}
+
 // ---------- 主流程 ----------
 const zhipu = await safe(fetchZhipu, '智谱');
 const volcRes = await safe(fetchVolc, '火山');
@@ -677,6 +747,7 @@ const xf = await safe(fetchXf, 'xf');
 const qianfan = await safe(fetchQianfan, '千帆');
 const magpieHealth = await safe(() => collectMagpieHealth(), 'magpie');
 const magpieConfig = await safe(fetchMagpieConfig, 'magpie配置');
+const magpiePools = await safe(() => collectPoolState(), 'magpie池状态');
 await maybeNotifyMagpie(magpieHealth);
 const intel = await safe(() => collectIntel({ root: ROOT }), '情报');
 
@@ -734,7 +805,7 @@ for (const a of (volcRes?.accounts || [])) {
   failStreak[lb] = a.error ? ((prevFailStreak[lb] || 0) + 1) : 0;
 }
 
-const data = { ts: Date.now(), zhipu, volc, volcAgent, volcAccounts: volcRes?.accounts || null, volcFailStreak: failStreak, deepseek, xf, qianfan, magpieHealth, magpieConfig, intel, history, daily, advice };
+const data = { ts: Date.now(), zhipu, volc, volcAgent, volcAccounts: volcRes?.accounts || null, volcFailStreak: failStreak, deepseek, xf, qianfan, magpieHealth, magpieConfig, magpiePools, intel, history, daily, advice };
 // 原子写：页面每 2 分钟拉一次，直接覆写会撞上"文件只写了一半"导致 JSON 解析失败（表现为部分卡片停在"加载中"）
 writeFileSync(dataPath + '.tmp', JSON.stringify(data));
 renameSync(dataPath + '.tmp', dataPath);
@@ -837,4 +908,35 @@ for (let i = 1; i <= 6 && !pushed; i++) {
     if (i < 6) await new Promise((r) => setTimeout(r, 5000));
   }
 }
-if (pushed) console.log('✓ 已推送，Pages 稍后自动更新');
+if (pushed) {
+  console.log('✓ 已推送，Pages 稍后自动更新');
+  // 部署健康闸（2026-11-01 deploy 撞车连环失败事故，防邮件轰炸）：
+  // 本轮推送时先核对「上一轮推送的 commit 是否已上线」——直接比线上 data.json 的 ts 与本地。
+  // 滞后 >15 分钟计一次部署失败；连败 ≥3 轮才走 wb_notify 告警，且 2 小时限速一次。
+  try {
+    const stPath = join(ROOT, 'deploy-health.json');
+    const st = existsSync(stPath) ? JSON.parse(readFileSync(stPath, 'utf8')) : { fails: 0, lastAlertTs: 0 };
+    // ① 评估上一轮推送：上次记录的本地 ts 是否已在线上（拉线上 data.json 比对）
+    if (st.prevLocalTs) {
+      let liveTs = null;
+      try {
+        const r = spawnSync('curl.exe', ['-s', '--max-time', '10', 'https://monitor.jivonlab.com/data.json'], { shell: true, encoding: 'utf8', timeout: 12000 });
+        liveTs = JSON.parse(r.stdout || '{}').ts ?? null;
+      } catch {}
+      if (liveTs != null && liveTs >= st.prevLocalTs) {
+        st.fails = 0; // 部署确认落地
+      } else {
+        st.fails = (st.fails || 0) + 1;
+        console.log(`[deploy-watch] 上一轮数据未上线（live=${liveTs} < local=${st.prevLocalTs}），连败 ${st.fails} 轮`);
+        if (st.fails >= 3 && Date.now() - (st.lastAlertTs || 0) > 2 * 60 * 60 * 1000) {
+          st.lastAlertTs = Date.now();
+          console.log('[deploy-watch] 连败≥3轮 → wb_notify 告警（2小时限速）');
+          try { spawnSync('python', ['E:\\ai agent\\00_System\\bin\\wb_notify.py', `[plan-monitor] Pages 部署连败≥3轮：线上数据滞后>15min（可能 deployment 撞车），站点数据过期，请查 Actions/手动 POST pages/builds`, '--tag', 'plan_monitor'], { shell: true, encoding: 'utf8', timeout: 10000 }); } catch {}
+        }
+      }
+    }
+    // ② 记录本轮推送的本地 ts，供下一轮核对
+    try { st.prevLocalTs = JSON.parse(readFileSync(dataPath, 'utf8')).ts; } catch {}
+    writeFileSync(stPath, JSON.stringify(st));
+  } catch (e) { console.log('[deploy-watch] 非致命错误: ' + (e.message || e)); }
+}
