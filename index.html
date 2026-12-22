@@ -401,6 +401,8 @@ function winRow(w){
 const pend=(html)=>`<div class="pend">${html}</div>`;
 
 // 首屏极简总览：每块一个平台，点击锚点跳到下方详情卡
+const dstr=(x)=>String(x||'').slice(0,10);
+const planFoot=(c)=>{if(!c)return '';const nm=c.planName||'';const ex=c.expiresAt?('到期 '+dstr(c.expiresAt)):'';return [nm,ex].filter(Boolean).join(' · ');};
 function renderMini(d){
   const el=$('mini');if(!el)return;
   const wname={session:'5h',weekly:'周',monthly:'月'};
@@ -412,7 +414,7 @@ function renderMini(d){
   const tileHtml=(href,name,val,color,footHtml)=>`<a class="mtile" href="#${href}"><div class="mname">${esc(name)}</div><div class="mval" style="color:${color}">${val}</div>${footHtml}</a>`;
   // 火山三窗口脚：5h/周/月 三条；cap=0（新套餐未生成）显灰轨 + —
   const vKeys=[['session','5h'],['weekly','周'],['monthly','月']];
-  const v3Foot=(ps)=>{const rows=vKeys.map(([k,lb])=>{const p=Array.isArray(ps)?ps.find(x=>x.key===k):null;const has=p&&p.cap>0;const col=has?pctColor(p.pct):'var(--mut)';const pct=has?p.pct.toFixed(1)+'%':'—';const w=has?Math.min(100,p.pct):0;return `<span class="v3row"><i class="v3k">${lb}</i><i class="v3bar"><b style="width:${w}%;background:${col}"></b></i><b class="v3p" style="color:${col}">${pct}</b></span>`;}).join('');return `<div class="mfoot" style="height:auto"><div class="v3">${rows}</div></div>`;};
+  const v3Foot=(ps,extra)=>{const rows=vKeys.map(([k,lb])=>{const p=Array.isArray(ps)?ps.find(x=>x.key===k):null;const has=p&&p.cap>0;const col=has?pctColor(p.pct):'var(--mut)';const pct=has?p.pct.toFixed(1)+'%':'—';const w=has?Math.min(100,p.pct):0;return `<span class="v3row"><i class="v3k">${lb}</i><i class="v3bar"><b style="width:${w}%;background:${col}"></b></i><b class="v3p" style="color:${col}">${pct}</b></span>`;}).join('');return `<div class="mfoot" style="height:auto"><div class="v3">${rows}</div>${extra?`<div class="msub">${esc(extra)}</div>`:''}</div>`;};
   const volcAcct=(acct,kind,href)=>{
     if(!acct)return;
     const base=`火山 ${kind==='coding'?'Coding':'Agent'}${acct.label?' · '+acct.label:''}`;
@@ -422,7 +424,7 @@ function renderMini(d){
       const m=ps.find(p=>p.key==='monthly');const mp=(m&&m.cap>0)?m.pct:null;
       const val=mp!=null?mp.toFixed(1)+'%':'—';
       const col=mp!=null?pctColor(mp):'var(--mut)';
-      vTiles.push(tileHtml(href,base,val,col,v3Foot(ps)));
+      vTiles.push(tileHtml(href,base,val,col,v3Foot(ps,planFoot(acct[kind]))));
     }
   };
   const vTiles=[];
@@ -511,7 +513,35 @@ function renderQianfan(q){
   <div class="meta">与智谱同：个人版有速率上限，多路并行会排队等待，无法当企业级并发池用。Agent 批量并行任务建议串行化，或把重活溢出到 xf 中转站 / DeepSeek 官方（按量、无限速）。</div></div>`;
 }
 
-function renderMagpie(m,h){
+// 当前年费池状态（2026-12-22 主任令）：三个年费池 + 当前组成员的状态/余额/重置
+function poolStateHtml(p){
+  if(!p||!Array.isArray(p.pools)||!p.pools.length) return '';
+  const stBadge=s=>{
+    if(s==='ok') return '<span class="badge" style="color:var(--green);border-color:var(--green)">可用</span>';
+    if(s==='cooldown') return '<span class="badge amber">窗口冷却</span>';
+    if(s==='quota') return '<span class="badge red">配额耗尽</span>';
+    if(s==='down') return '<span class="badge red">已摘除</span>';
+    return '<span class="badge">'+esc(String(s))+'</span>';
+  };
+  const nf=n=>n==null?'—':Number(n).toLocaleString('zh-CN');
+  const rtime=s=>{
+    if(!s) return '—';
+    const d=new Date(String(s).replace(' +0800 CST','').replace(' ','T'));
+    return isNaN(d.getTime())?esc(String(s)):d.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+  };
+  const rows=p.pools.map(x=>{
+    const annual=['volcengine-30','volcengine-31','volcengine-32'].includes(x.id);
+    const tag=annual?' <span class="badge orange">年费</span>':(x.inGroup?' <span class="badge blue">在组</span>':'');
+    const remainTxt=x.remain!=null?nf(x.remain)+' 次':'—';
+    return `<div class="krow"><span style="flex:1;min-width:0">${esc(x.name||x.id)}${tag}<br><span class="meta" style="font-family:var(--mono)">${esc(x.id)}</span></span>
+      <span style="text-align:right;flex:0 0 auto">${stBadge(x.status)}<br><span class="meta">余额 ${remainTxt} · 重置 ${rtime(x.reset)}</span></span></div>`;
+  }).join('');
+  const asOf=[p.balanceTs&&('余额 '+new Date(p.balanceTs).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})),p.updated&&('状态 '+new Date(String(p.updated).replace(' ','T')).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}))].filter(Boolean).join(' · ');
+  return `<div class="row"><div class="top"><b>当前模型池状态（余额·配额·重置）</b><span class="pct">${p.pools.length} 池</span></div>${rows}
+    <div class="meta">余额＝本月剩余请求次数（纯本地推算 ±30%）；重置＝最近一次 429 后的窗口恢复时间。<br>数据源：轮换状态快照 ＋ 本地余额仪表 ＋ 订阅组配置。${asOf?' 采集：'+asOf:''}</div></div>`;
+}
+
+function renderMagpie(m,h,p){
   const el=$('magbody');
   if(m==null&&h==null){el.innerHTML=pend('待采集：下轮 2 分钟采集后显示 magpie 配置结构与路由健康。');return}
   let html='';
@@ -543,6 +573,8 @@ function renderMagpie(m,h){
       <div style="display:flex;align-items:flex-end;gap:3px;height:46px;margin:6px 0 2px">${bars}</div></div>`;
     }
   } else if(h&&h.error){ html+=`<div class="meta">路由健康采集失败：${esc(h.error)}</div>`; }
+  // 当前年费池状态（2026-12-22 主任令）
+  html+=poolStateHtml(p);
   el.innerHTML=html||pend('暂无数据');
 }
 
@@ -865,11 +897,11 @@ function render(d){
     } else {
       if(v1.coding&&v1.coding.periods){
         $('vedition').textContent=v1.coding.edition;
-        $('vbody').innerHTML=v1.coding.periods.map(p=>winRow({...p,approx:1})).join('');
+        $('vbody').innerHTML=v1.coding.periods.map(p=>winRow({...p,approx:1})).join('')+((v1.coding.planName||v1.coding.expiresAt)?`<div class="meta">${esc([v1.coding.planName,v1.coding.planTier?('档位 '+v1.coding.planTier):'',v1.coding.expiresAt?('到期 '+dstr(v1.coding.expiresAt)):'',v1.coding.account?('账号 '+v1.coding.account):''].filter(Boolean).join(' · '))}</div>`:'');
       } else $('vbody').innerHTML=pend('未发现已订阅的 Coding Plan，或 arkcli 未返回该 SKU。');
       if(v1.agent&&v1.agent.periods){
         $('vaedition').textContent=v1.agent.tier?v1.agent.tier.charAt(0).toUpperCase()+v1.agent.tier.slice(1):'Personal';
-        $('vabody').innerHTML=v1.agent.periods.map(p=>winRow(p)).join('')+
+        $('vabody').innerHTML=v1.agent.periods.map(p=>winRow(p)).join('')+(v1.agent.planName||v1.agent.expiresAt?`<div class="meta">${esc([v1.agent.planName,v1.agent.expiresAt?('到期 '+dstr(v1.agent.expiresAt)):'',v1.agent.account?('账号 '+v1.agent.account):''].filter(Boolean).join(' · '))}</div>`:'')+
           '<div class="note">额度单位 = AFP 燃料值（非请求次数），Agent 长任务按 token 折算；与 Coding Plan 分开计。</div>';
       } else $('vabody').innerHTML=pend('未发现已订阅的 Agent Plan，或 arkcli 未返回该 SKU。');
     }
@@ -921,7 +953,7 @@ function render(d){
   renderDeepseek(d.deepseek);
   renderXf(d.xf);
   renderQianfan(d.qianfan);
-  renderMagpie(d.magpieConfig,d.magpieHealth);
+  renderMagpie(d.magpieConfig,d.magpieHealth,d.magpiePools);
   renderIntel(d.intel);
   // 今日（双口径：火山主力=5小时窗口用量估算；xf=中转实测；智谱已退订）
   const x=d.xf, xrate=(x&&x.cnyPerUsd)||0.1479; // v 已在函数开头声明（d.volc）
